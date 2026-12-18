@@ -118,6 +118,8 @@ std::string narrow(const wchar_t* s) {
 
 // quote one argument by CommandLineToArgvW rules, so the child's C runtime
 // recovers it exactly.
+//
+// NOT used for a cmd.exe payload -- see cmd_payload_index().
 std::string quote_arg(std::string_view arg) {
     const bool needs = arg.empty() ||
                        arg.find_first_of(" \t\"") != std::string_view::npos;
@@ -141,6 +143,40 @@ std::string quote_arg(std::string_view arg) {
     out.push_back('"');
     return out;
 }
+
+// ── cmd.exe /c: the one argument that must NOT be quoted as argv ──────────
+//
+// `cmd.exe /c <payload>` does not hand the payload to a C runtime: cmd parses
+// it itself, where \" is not an escape (cmd knows ^ and ""). Quoting it by
+// CommandLineToArgvW rules turns `python -c "print(1)"` into
+// `python -c \"print(1)\"` and `powershell -c "..."` only echoes.
+// Hand the payload over verbatim inside ONE pair of quotes, the shape cmd's
+// /c expects (it strips the outer pair and parses the rest).
+[[nodiscard]] std::size_t cmd_payload_index(const char* program,
+                                            const char* const* argv,
+                                            std::size_t argc) noexcept {
+    if (!program || !argv || argc < 3) return std::string::npos;
+    std::string_view exe{program};
+    if (const auto slash = exe.find_last_of("\\/"); slash != std::string_view::npos)
+        exe.remove_prefix(slash + 1);
+    const auto ieq = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto lc = [](char c) {
+                return static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+            };
+            if (lc(a[i]) != lc(b[i])) return false;
+        }
+        return true;
+    };
+    if (!ieq(exe, "cmd") && !ieq(exe, "cmd.exe")) return std::string::npos;
+    const std::string_view sw{argv[argc - 2]};
+    if (sw.size() != 2 || (sw[0] != '/' && sw[0] != '-')) return std::string::npos;
+    const char f = static_cast<char>(sw[1] >= 'A' && sw[1] <= 'Z' ? sw[1] + 32 : sw[1]);
+    if (f != 'c' && f != 'k') return std::string::npos;
+    return argc - 1;
+}
+
 
 // ── appcontainer profile management ────────────────────────────────────────
 //
@@ -1133,11 +1169,22 @@ Result<Spawned> spawn(Compiled c, const SpawnRequest& req) {
     // argv[0] is the program NAME (the posix convention all three backends
     // share); the command line is the program followed by argv[1..]. pushing
     // argv[0] as well would run `prog prog arg` on every call.
+    // Except for the cmd.exe payload (see cmd_payload_index): that one
+    // argument is a command line for cmd's own parser, not an argv element.
+    std::size_t argc = 0;
+    while (req.argv && req.argv[argc]) ++argc;
+    const std::size_t payload = cmd_payload_index(req.program, req.argv, argc);
+
     std::string cmdline = quote_arg(req.program);
-    for (const char* const* a = req.argv; *a; ++a) {
-        if (a == req.argv) continue;  // argv[0]: the name, already in front
+    for (std::size_t i = 1; i < argc; ++i) {
         cmdline += " ";
-        cmdline += quote_arg(*a);
+        if (i == payload) {
+            cmdline += "\"";
+            cmdline += req.argv[i];
+            cmdline += "\"";
+        } else {
+            cmdline += quote_arg(req.argv[i]);
+        }
     }
     const std::wstring wcmdline = widen(cmdline);
     const std::wstring wworkdir = req.workdir.empty() ? std::wstring{} : widen(req.workdir);
